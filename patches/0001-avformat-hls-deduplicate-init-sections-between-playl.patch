@@ -1,0 +1,184 @@
+From ecd94c1db2b8af3afaab73fe7640540d541ad707 Mon Sep 17 00:00:00 2001
+From: KFERMercer <KFER.Mercer@gmail.com>
+Date: Tue, 3 Nov 2026 17:54:49 +0800
+Subject: [PATCH 1/2] avformat/hls: deduplicate init sections between playlist
+ reloads
+
+Live playlists repeat the same EXT-X-MAP tag on every reload. Each
+reload allocated a new init section for it and appended the entry to
+pls->init_sections, so the list grew without bound over the lifetime
+of a live stream.
+
+The reload also gave the segments a different init_section pointer
+than the cached one, so update_init_section() re-downloaded the
+initialization section after every reload. The sub-demuxer then
+received a duplicate ftyp/moov sequence ("Found duplicated MOOV Atom.
+Skipped it") and playback stuttered.
+
+Reuse the init section stored in pls->init_sections when a newly
+parsed EXT-X-MAP matches an existing one by URL and byte range, so
+segments keep pointing at a stable instance. key, key_type and iv are
+not part of the comparison: iv is derived from the media sequence
+number whenever the playlist carries no explicit IV, and an encrypted
+initialization section cannot be processed anyway since its data is
+handed to the sub-demuxer verbatim.
+
+Registering a new section in the caller also fixes two error paths of
+new_init_section(): dynarray_add() freed the whole init_sections
+array on allocation failure, leaking every entry, and an invalid key
+URL freed a struct segment already owned by the array.
+
+Signed-off-by: KFERMercer <KFER.Mercer@gmail.com>
+---
+ libavformat/hls.c | 86 +++++++++++++++++++++++++++++++----------------
+ 1 file changed, 57 insertions(+), 29 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 0e1a1ba..68d436b 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -444,51 +444,66 @@ struct init_section_info {
+     char byterange[32];
+ };
+ 
+-static struct segment *new_init_section(struct playlist *pls,
++/*
++ * Return the init section from pls->init_sections matching info, or a new
++ * one that the caller has to add to pls->init_sections when *is_new is set.
++ */
++static struct segment *get_init_section(struct playlist *pls,
+                                         struct init_section_info *info,
+-                                        const char *url_base)
++                                        const char *url_base,
++                                        int *is_new)
+ {
+     struct segment *sec;
+     char tmp_str[MAX_URL_SIZE], *ptr = tmp_str;
++    int64_t size = -1, url_offset = 0; /* size -1: the entire file */
++    int i;
+ 
+-    if (!info->uri[0])
+-        return NULL;
++    *is_new = 1;
+ 
+-    sec = av_mallocz(sizeof(*sec));
+-    if (!sec)
++    if (!info->uri[0])
+         return NULL;
+ 
+     if (!av_strncasecmp(info->uri, "data:", 5)) {
+         ptr = info->uri;
+     } else {
+         ff_make_absolute_url(tmp_str, sizeof(tmp_str), url_base, info->uri);
+-        if (!tmp_str[0]) {
+-            av_free(sec);
++        if (!tmp_str[0])
+             return NULL;
+-        }
+-    }
+-    sec->url = av_strdup(ptr);
+-    if (!sec->url) {
+-        av_free(sec);
+-        return NULL;
+     }
+ 
+     if (info->byterange[0]) {
+-        sec->size = strtoll(info->byterange, NULL, 10);
+-        ptr = strchr(info->byterange, '@');
+-        if (ptr)
+-            sec->url_offset = strtoll(ptr+1, NULL, 10);
+-        if (sec->size < 0 || sec->url_offset < 0 || sec->size > INT64_MAX - sec->url_offset) {
+-            av_freep(&sec->url);
+-            av_free(sec);
++        char *br_ptr = strchr(info->byterange, '@');
++
++        size = strtoll(info->byterange, NULL, 10);
++        if (br_ptr)
++            url_offset = strtoll(br_ptr + 1, NULL, 10);
++        if (size < 0 || url_offset < 0 || size > INT64_MAX - url_offset)
+             return NULL;
++    }
++
++    /* Live playlists repeat the same EXT-X-MAP tag on every reload. Reuse
++     * the matching init section instead of allocating a new one, which
++     * would make the segments lose their stable pointer to it and would
++     * grow pls->init_sections without bound. */
++    for (i = 0; i < pls->n_init_sections; i++) {
++        sec = pls->init_sections[i];
++        if (sec->size == size && sec->url_offset == url_offset &&
++            !strcmp(sec->url, ptr)) {
++            *is_new = 0;
++            return sec;
+         }
+-    } else {
+-        /* the entire file is the init section */
+-        sec->size = -1;
+     }
+ 
+-    dynarray_add(&pls->init_sections, &pls->n_init_sections, sec);
++    sec = av_mallocz(sizeof(*sec));
++    if (!sec)
++        return NULL;
++    sec->url = av_strdup(ptr);
++    if (!sec->url) {
++        av_free(sec);
++        return NULL;
++    }
++    sec->size       = size;
++    sec->url_offset = url_offset;
+ 
+     return sec;
+ }
+@@ -956,11 +971,12 @@ static int parse_playlist(HLSContext *c, const char *url,
+                 pls->type = PLS_TYPE_VOD;
+         } else if (av_strstart(line, "#EXT-X-MAP:", &ptr)) {
+             struct init_section_info info = {{0}};
++            int is_new = 1;
+             ret = ensure_playlist(c, &pls, url);
+             if (ret < 0)
+                 goto fail;
+             ff_parse_key_value(ptr, handle_init_section_args, &info);
+-            cur_init_section = new_init_section(pls, &info, url);
++            cur_init_section = get_init_section(pls, &info, url, &is_new);
+             if (!cur_init_section) {
+                 ret = AVERROR(ENOMEM);
+                 goto fail;
+@@ -977,20 +993,32 @@ static int parse_playlist(HLSContext *c, const char *url,
+             if (key_type != KEY_NONE) {
+                 ff_make_absolute_url(tmp_str, sizeof(tmp_str), url, key);
+                 if (!tmp_str[0]) {
+-                    av_free(cur_init_section);
++                    if (is_new)
++                        free_segment_dynarray(&cur_init_section, 1);
+                     ret = AVERROR_INVALIDDATA;
+                     goto fail;
+                 }
++                av_freep(&cur_init_section->key);
+                 cur_init_section->key = av_strdup(tmp_str);
+                 if (!cur_init_section->key) {
+-                    av_free(cur_init_section);
++                    if (is_new)
++                        free_segment_dynarray(&cur_init_section, 1);
+                     ret = AVERROR(ENOMEM);
+                     goto fail;
+                 }
+             } else {
+-                cur_init_section->key = NULL;
++                av_freep(&cur_init_section->key);
+             }
+ 
++            if (is_new) {
++                ret = av_dynarray_add_nofree(&pls->init_sections,
++                                             &pls->n_init_sections,
++                                             cur_init_section);
++                if (ret < 0) {
++                    free_segment_dynarray(&cur_init_section, 1);
++                    goto fail;
++                }
++            }
+         } else if (av_strstart(line, "#EXT-X-START:", &ptr)) {
+             const char *time_offset_value = NULL;
+             ret = ensure_playlist(c, &pls, url);
+-- 
+2.47.3
+

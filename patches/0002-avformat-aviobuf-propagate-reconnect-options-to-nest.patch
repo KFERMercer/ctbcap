@@ -1,0 +1,48 @@
+From 9ce5c60b67e39ae5c3339e1950896beb38eacf98 Mon Sep 17 00:00:00 2001
+From: KFERMercer <KFER.Mercer@gmail.com>
+Date: Tue, 3 Nov 2026 17:54:58 +0800
+Subject: [PATCH 2/2] avformat/aviobuf: propagate reconnect options to nested
+ connections
+
+ffio_copy_url_options() propagates a fixed set of options from a
+parent AVIOContext to the dictionary that demuxers such as HLS and
+DASH use when they open nested connections for sub-playlists, media
+segments and initialization sections.
+
+The reconnect options were not part of the set, so those nested
+connections were created with reconnecting disabled even when it had
+been enabled on the parent connection. A single dropped connection
+then aborted the stream with "Error reading HTTP response: End of
+file" instead of reconnecting.
+
+Also propagate tls_verify so that a nested HTTPS connection follows
+the same certificate validation policy as the parent one; without it
+a stream that is playable with tls_verify=0 still fails when the
+demuxer opens its segments over HTTPS.
+
+Signed-off-by: KFERMercer <KFER.Mercer@gmail.com>
+---
+ libavformat/aviobuf.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index cc71638..c13686a 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -994,7 +994,12 @@ void ffio_write_lines(AVIOContext *s, const unsigned char *buf, int size,
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
+-        "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
++        "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy",
++        "reconnect", "reconnect_at_eof", "reconnect_on_network_error",
++        "reconnect_on_http_error", "reconnect_streamed",
++        "reconnect_delay_max", "reconnect_delay_total_max",
++        "reconnect_max_retries",
++        "tls_verify", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+-- 
+2.47.3
+
